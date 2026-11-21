@@ -20,7 +20,7 @@ const look = await tools.inference.generate({
 })
 ```
 
-Status: experimental, maintained for its author's own use, tested with OpenCode 2.1.4 (running on Bun). Issues and pull requests are welcome; there is no broad compatibility promise.
+Status: experimental, maintained for its author's own use. File inputs require OpenCode's plugin `permission.assert` API (available in 2.3.2). Issues and pull requests are welcome; there is no broad compatibility promise.
 
 ## Set up
 

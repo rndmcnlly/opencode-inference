@@ -170,6 +170,13 @@ test("sessionless failures throw without echoing details", async () => {
 })
 test("Effect error tags are surfaced", async () => {
   await expect(interrogateResult({ paths: [], question: "x" }, { registry, generateText: async () => { throw { _tag: "ServiceUnavailableError", message: "secret" } } })).rejects.toThrow("generation failed (ServiceUnavailableError)")
+  const run = () => interrogateResult({ paths: [], question: "x" }, {
+    registry, generateText: async () => {
+      throw { _tag: "Generate.ProviderRequestError", reason: "authentication", status: 401, message: "secret" }
+    },
+  })
+  await expect(run()).rejects.toThrow("generation failed (Generate.ProviderRequestError, authentication, HTTP 401)")
+  await expect(run()).rejects.not.toThrow("secret")
 })
 test("empty sessionless output throws", async () => {
   await expect(interrogateResult({ paths: [], question: "x" }, { registry, generateText: async () => "  " })).rejects.toThrow("empty model response")

@@ -6,7 +6,9 @@
 // imported siblings would stay stale until restart.
 import { homedir } from "os"
 import { extname, isAbsolute, relative, resolve, sep } from "path"
-import { open, realpath } from "fs/promises"
+import { open, readFile, realpath } from "node:fs/promises"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
 import { constants } from "fs"
 
 const ENDPOINT = "https://openrouter.ai/api/alpha/decisions"
@@ -70,10 +72,14 @@ export type Source = string | Record<string, any>
 export async function readInferenceSection(section: Section, source: Source = CONFIG_PATH): Promise<Record<string, any>> {
   let raw: any = source, label = "plugin options"
   if (typeof source === "string") {
-    const file = Bun.file(source)
-    if (!(await file.exists())) return {}
     label = source
-    try { raw = await file.json() } catch { throw new Error(`inference: ${source} is not valid JSON`) }
+    let text: string
+    try { text = await readFile(source, "utf8") }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {}
+      throw new Error(`inference: cannot read ${source}`)
+    }
+    try { raw = JSON.parse(text) } catch { throw new Error(`inference: ${source} is not valid JSON`) }
   }
   if (!(object(raw) && (raw[section] === undefined || object(raw[section])))) throw new Error(`inference: ${label}: ${section} must be an object`)
   return raw[section] ?? {}
@@ -105,45 +111,21 @@ export type ToolCall = { signal?: AbortSignal; sessionID: string; agent: string;
 export function sessionFileAccess(ctx: any, context: ToolCall, tool = "inference.decide"): FileAccess {
   const directory = ctx.location.directory
   const root = ctx.location.project?.directory ?? directory
-  // Errors name the calling tool, action, and path (caller-supplied, not file contents).
-  const deny = (ok: unknown, message: string) => { if (!ok) throw new Error(`${tool}: ${message}`) }
   const authorize = async (path: string) => {
-    const request = async (action: string, resources: string[]) => {
-      // V2 plugin contexts omit permission.create; use the authenticated CLI.
-      const controller = new AbortController()
-      const waitingSignal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal
-      const replies = new Map<string, string>()
-      let wake: (() => void) | undefined
-      const stream = (async () => {
-        for await (const event of ctx.event.subscribe({ signal: waitingSignal })) {
-          if (event.type === "permission.replied" && event.data.sessionID === context.sessionID) {
-            replies.set(event.data.requestID, event.data.reply)
-            wake?.()
-          }
-        }
-      })().catch(error => { if (!waitingSignal.aborted) throw error })
-      try {
-        const process = Bun.spawn(["opencode", "api", "post", `/api/session/${context.sessionID}/permission`, "--data", JSON.stringify({
-          agent: context.agent, action, resources,
-          source: { type: "tool", messageID: context.messageID, id: context.id },
-          metadata: { tool, purpose: "Read and upload supplied evidence" },
-        })], { cwd: directory, stdout: "pipe", stderr: "pipe", signal: context.signal })
-        const [text, exit] = await Promise.all([new globalThis.Response(process.stdout).text(), process.exited, new globalThis.Response(process.stderr).text()])
-        deny(exit === 0, "could not evaluate file permissions")
-        const result = JSON.parse(text)
-        const decision = result.data ?? result
-        if (decision.effect === "ask") {
-          while (!replies.has(decision.id)) {
-            context.signal?.throwIfAborted()
-            await Promise.race([new Promise<void>(resolve => { wake = resolve }), stream.then(() => { throw new Error("File permission event stream ended") })])
-          }
-          deny(replies.get(decision.id) !== "reject", `${action} permission rejected for ${resources[0]}`)
-        } else deny(decision.effect === "allow", `${action} permission denied for ${resources[0]}${action === "external_directory" ? " (outside the project; copy it in or ask the user to allow it)" : ""}`)
-      } finally { controller.abort(); await stream }
+    if (typeof ctx.permission?.assert !== "function")
+      throw new Error(`${tool}: file access requires OpenCode's plugin permission.assert API`)
+    const request = async (action: string) => {
+      context.signal?.throwIfAborted()
+      await ctx.permission.assert({
+        sessionID: context.sessionID, agent: context.agent, action, resources: [path], save: [path],
+        source: { type: "tool", messageID: context.messageID, id: context.id },
+        metadata: { tool, purpose: "Read and upload supplied evidence" },
+      }, { signal: context.signal })
+      context.signal?.throwIfAborted()
     }
     const rel = relative(root, path)
-    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) await request("external_directory", [path])
-    await request("read", [path])
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) await request("external_directory")
+    await request("read")
   }
   return { directory, authorize }
 }
@@ -477,7 +459,7 @@ export function keyReader(deps: { credentials?: () => Promise<Record<string, any
     if (path !== undefined) {
       if (typeof path !== "string") throw new Error(`inference: credentials.${provider} must be a key file path`)
       let text: string
-      try { text = await Bun.file(expandHome(path)).text() }
+      try { text = await readFile(expandHome(path), "utf8") }
       catch { throw new Error(`inference: cannot read credentials.${provider} (${path})`) }
       return parseKeyFile(text, env, `credentials.${provider} (${path})`)
     }
@@ -676,8 +658,17 @@ type GenerateOptions = {
 
 // Error class names and Effect tags carry no submitted data; messages might, so they stay redacted.
 function errorKind(error: unknown) {
-  const name = (error as any)?._tag ?? (error instanceof Error ? error.name : undefined)
-  return typeof name === "string" && /^[A-Za-z]+Error$/.test(name) && name !== "Error" ? ` (${name})` : ""
+  const value = error as { _tag?: unknown; reason?: unknown; status?: unknown } | undefined
+  const name = value?._tag ?? (error instanceof Error ? error.name : undefined)
+  if (typeof name !== "string" || !/^(?:[A-Za-z]+\.)*[A-Za-z]+Error$/.test(name) || name === "Error") return ""
+  const details = [name]
+  if (name === "Generate.ProviderRequestError") {
+    if (typeof value?.reason === "string" && ["authentication", "rate_limit", "content_filter", "invalid_request", "overloaded", "provider"].includes(value.reason))
+      details.push(value.reason)
+    if (typeof value?.status === "number" && Number.isInteger(value.status) && value.status >= 400 && value.status <= 599)
+      details.push(`HTTP ${value.status}`)
+  }
+  return ` (${details.join(", ")})`
 }
 function need(ok: unknown, message: string): asserts ok {
   if (!ok) throw new Error(`inference.generate: ${message}`)
@@ -696,10 +687,10 @@ function jsonContext(value: unknown, seen = new Set<object>()): void {
 // Host scripts have no plugin context: reach the same registry and sessionless
 // generate through the authenticated CLI.
 async function cli(args: string[]): Promise<any> {
-  const process = Bun.spawn(["opencode", "api", ...args], { stdout: "pipe", stderr: "pipe" })
-  const [text, exit] = await Promise.all([new Response(process.stdout).text(), process.exited, new Response(process.stderr).text()])
-  need(exit === 0, `opencode api ${args[0]} ${args[1]} failed`)
-  const value = JSON.parse(text)
+  let stdout: string
+  try { ({ stdout } = await promisify(execFile)("opencode", ["api", ...args], { maxBuffer: 16 * 1024 * 1024 })) }
+  catch { throw new Error(`inference.generate: opencode api ${args[0]} ${args[1]} failed`) }
+  const value = JSON.parse(stdout)
   return value?.data ?? value
 }
 export const cliRegistry: Registry = {

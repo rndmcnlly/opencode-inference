@@ -306,11 +306,16 @@ describe("Tinfoil OpenAI-format transport", () => {
     expect(result.answers.impact).toMatchObject({ type: "score", score: 1.8, legend: { 0: "None", 1: "Minor", 2: "Unusable" } })
   })
   test("attestation evidence is returned for attested routes", async () => {
-    const doc = { securityVerified: true, enclaveHost: "router.tinfoil.sh", configRepo: "tinfoilsh/confidential-model-router", releaseDigest: "abc", codeFingerprint: "c1", enclaveFingerprint: "e1", tlsPublicKey: "k" }
+    const doc = { metadata: { host: "router.tinfoil.sh", verifiedAt: new Date(0) }, verifiedFacts: { toJSON: () => ({
+      config_repo: "tinfoilsh/confidential-model-router", code_digest: "abc", config: { digest: "cfg", name: "test" },
+      code_measurement: { platform: "tdx", rtmr1: "aa" }, enclave_measurement: { platform: "tdx", rtmr1: "aa", rtmr2: "bb" },
+      crypto_material: [{ data: "private" }],
+    }) } } as any
     const secure = Object.assign((async () => Response.json(tinfoilAnswer)) as typeof fetch, { attestation: () => attestationEvidence(doc) })
     const result = await createClient({ readKey: async () => "tk", secureFetch: async () => secure })({ ...request, model: "tinfoil/decision-large" })
-    expect(result.attestation).toEqual({ verified: true, enclaveHost: "router.tinfoil.sh", configRepo: "tinfoilsh/confidential-model-router", releaseDigest: "abc", codeFingerprint: "c1", enclaveFingerprint: "e1" })
-    expect(() => attestationEvidence({ ...doc, securityVerified: false })).toThrow("not securityVerified")
+    expect(result.attestation).toEqual({ verified: true, enclaveHost: "router.tinfoil.sh", configRepo: "tinfoilsh/confidential-model-router", releaseDigest: "abc", configDigest: "cfg", configName: "test",
+      verifiedAt: new Date(0).toISOString(), codeFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/), enclaveFingerprint: result.attestation?.codeFingerprint })
+    expect(() => attestationEvidence({ ...doc, verifiedFacts: undefined })).toThrow("no current verified")
   })
   test("refusals pass through per question", async () => {
     const value = structuredClone(tinfoilAnswer)
@@ -319,10 +324,10 @@ describe("Tinfoil OpenAI-format transport", () => {
     expect((await client({ ...request, model: "tinfoil/decision-small" })).answers.outage).toEqual({ type: "refusal" })
   })
   test("attestation failure is reported without plaintext fallback", async () => {
-    const failure = Object.assign(new Error("body with secret state"), { name: "KeyConfigMismatchError" })
+    const failure = Object.assign(new Error("body with secret state"), { name: "AttestationError" })
     const client = createClient({ readKey: async () => "tk", secureFetch: async () => (async () => { throw failure }) as typeof fetch })
     const rejected = client({ ...request, model: "tinfoil/decision-large" })
-    await expect(rejected).rejects.toThrow("(KeyConfigMismatchError); nothing was sent unverified. Known first-request transient")
+    await expect(rejected).rejects.toThrow("(AttestationError); nothing was sent unverified.")
     await expect(rejected).rejects.not.toThrow("secret")
   })
   test("media on a Tinfoil route fails before file access", async () => {

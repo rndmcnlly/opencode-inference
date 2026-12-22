@@ -28,6 +28,11 @@ describe("credentials", () => {
   test("falls back to the same-named OpenCode provider, then names every option", async () => {
     const registry = { list: async () => [seeing("tinfoil", "kimi-k3", { apiKey: "from-registry" })], defaultModel: async () => undefined }
     expect(await keyReader({ env: {}, registry })("tinfoil-decisions")).toBe("from-registry")
+    const proxy = { ...registry, list: async () => [seeing("tinfoil", "kimi-k3", {
+      apiKey: "proxy-only", baseURL: "https://unencrypted.opencode-tinfoil.invalid/",
+      tinfoil: { baseURL: "https://proxy.example/sealed/v1/" },
+    })] }
+    await expect(keyReader({ env: {}, registry: proxy })("tinfoil-decisions")).rejects.toThrow("no tinfoil credential")
     await expect(keyReader({ env: {}, registry })("openrouter-decisions")).rejects.toThrow(/OPENROUTER_API_KEY.*credentials\.openrouter.*openrouter provider/)
   })
 })

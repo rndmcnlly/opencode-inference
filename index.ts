@@ -10,6 +10,8 @@ import { open, readFile, realpath } from "node:fs/promises"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { constants } from "fs"
+import { createHash } from "node:crypto"
+import type { VerificationReport, RouterHTTPClient, EnclaveHTTPClient } from "tinfoil"
 
 const ENDPOINT = "https://openrouter.ai/api/alpha/decisions"
 export const TINFOIL_BASE = "https://inference.tinfoil.sh/v1/"
@@ -391,25 +393,78 @@ export function fromOpenAIDecisions(value: any, questions: Record<string, Questi
   return result
 }
 
-// Checkable evidence, not just a label: fingerprints can be compared against
-// Tinfoil's published release for configRepo at releaseDigest.
-export type Attestation = { verified: true; enclaveHost: string; configRepo: string; releaseDigest: string; codeFingerprint: string; enclaveFingerprint: string; verifiedAt?: string }
-export type SecureFetch = typeof fetch & { attestation?: () => Attestation }
-export function attestationEvidence(doc: any): Attestation {
-  if (doc?.securityVerified !== true) throw new Error("inference: Tinfoil verification document is not securityVerified")
-  const { enclaveHost, configRepo, releaseDigest, codeFingerprint, enclaveFingerprint, verifiedAt } = doc
-  return { verified: true, enclaveHost, configRepo, releaseDigest, codeFingerprint, enclaveFingerprint, ...(verifiedAt ? { verifiedAt } : {}) }
+export type Attestation = { verified: true; enclaveHost: string; configRepo: string; releaseDigest: string; codeFingerprint?: string; enclaveFingerprint: string; verifiedAt?: string; configDigest?: string; configName?: string }
+export type SecureFetch = typeof fetch & { attestation?: (response: globalThis.Response) => Attestation }
+// Display-only fingerprints of the SDK's canonical JSON register values.
+// A release may fix just a subset of registers, or none at all.
+export function attestationEvidence(report?: VerificationReport): Attestation {
+  if (!report?.verifiedFacts || !report.metadata.host) throw new Error("inference: no current verified Tinfoil report")
+  const { code_measurement: code, enclave_measurement: measured, config, config_repo, code_digest } = report.verifiedFacts.toJSON()
+  const keys = Object.keys(code ?? measured).sort()
+  const fingerprint = (values: Record<string, string | undefined>) =>
+    createHash("sha256").update(JSON.stringify(keys.map(k => [k, values[k]]))).digest("hex")
+  return {
+    verified: true, enclaveHost: report.metadata.host, configRepo: config_repo, releaseDigest: code_digest,
+    ...(code ? { codeFingerprint: fingerprint(code) } : {}), enclaveFingerprint: fingerprint(measured),
+    verifiedAt: report.metadata.verifiedAt.toISOString(),
+    ...(config ? { configDigest: config.digest, ...(config.name ? { configName: config.name } : {}) } : {}),
+  }
 }
-export const attestationSchema = { type: "object", description: "Present only when this plugin itself verified a Tinfoil enclave (decide's tinfoil models, generate's image calls to Tinfoil-packaged providers).", properties: {
+export const attestationSchema = { type: "object", description: "Present when this plugin verified the Tinfoil enclave itself.", properties: {
   verified: { const: true }, enclaveHost: { type: "string" }, configRepo: { type: "string" }, releaseDigest: { type: "string" },
-  codeFingerprint: { type: "string" }, enclaveFingerprint: { type: "string", description: "Equal to codeFingerprint when the running enclave matches the published release." },
-  verifiedAt: { type: "string", description: "When this plugin process attested; one attestation is reused across calls." },
-}, required: ["verified", "enclaveHost", "configRepo", "releaseDigest", "codeFingerprint", "enclaveFingerprint"] }
-export type TinfoilSettings = { baseURL?: string; attestationBundleURL?: string; enclaveURL?: string; configRepo?: string; transport?: "ehbp" | "tls" }
+  configDigest: { type: "string" }, configName: { type: "string" },
+  codeFingerprint: { type: "string", description: "Present if the release fixes CPU registers." },
+  enclaveFingerprint: { type: "string", description: "SHA-256 over the corresponding measured registers, or all registers when the release fixes none." },
+  verifiedAt: { type: "string", description: "SDK verification time; the SDK refreshes expired attestations." },
+}, required: ["verified", "enclaveHost", "configRepo", "releaseDigest", "enclaveFingerprint"] }
+export type TinfoilSettings = { baseURL?: string; proxyURL?: string; attestationBundleURL?: string; enclaveURL?: string; configRepo?: string; transport?: "ehbp" | "tls"; userCacheSecret?: string }
 const secureFetches = new Map<string, Promise<SecureFetch>>()
-// Never plain fetch for Tinfoil: SecureClient verifies attestation first and
-// throws rather than sending a body unencrypted. One attested client per
-// endpoint (e.g. Tinfoil itself, or a Tinfoil-hosted gateway with its own bundle URL).
+const noRedirect = async (input: RequestInfo | URL, init?: RequestInit) => {
+  const response = await fetch(input, { ...init, redirect: "error" })
+  if (response.status >= 300 && response.status < 400) throw new Error("unexpected proxy redirect")
+  return response
+}
+export async function connectTinfoil(settings: TinfoilSettings, sdk: typeof import("tinfoil")) {
+  const api = new URL(settings.baseURL ?? TINFOIL_BASE)
+  const base = api.href.replace(/\/+$/, "")
+  if (api.username || api.password || /[?#]/.test(base) || !base.endsWith("/v1")) throw new Error("inference: invalid Tinfoil baseURL")
+  const mount = base.slice(0, -3)
+  const enclave = settings.enclaveURL ? new URL(settings.enclaveURL) : undefined
+  const routerRepo = "tinfoilsh/confidential-model-router"
+  const repo = settings.configRepo ?? routerRepo
+  if (enclave && (enclave.protocol !== "https:" || enclave.href !== `${enclave.origin}/` || settings.userCacheSecret))
+    throw new Error("inference: explicit enclave requires HTTPS origin without router cache secret")
+  if (!enclave && repo !== routerRepo) throw new Error("inference: custom configRepo requires enclaveURL")
+  const direct = mount === "https://inference.tinfoil.sh" || mount === enclave?.origin
+  if (settings.proxyURL !== undefined && (direct || settings.proxyURL.replace(/\/+$/, "") !== mount))
+    throw new Error("inference: proxyURL must match Tinfoil API mount")
+  const relay = settings.attestationBundleURL ?? (direct ? undefined : mount)
+  const transport = { kind: "ehbp" as const, ...(direct ? {} : { proxyURL: mount, fetch: noRedirect }) }
+  const fetchAttestation = relay === undefined ? undefined : sdk.attestationRelay(relay, { fetch: noRedirect })
+  const client = enclave
+    ? await sdk.EnclaveHTTPClient.create(enclave.host, repo === routerRepo ? { kind: "eitherPin", repo, project: repo } : { kind: "repoPin", repo }, { transport, fetchAttestation })
+    : await sdk.RouterHTTPClient.create({ transport, userCacheSecret: settings.userCacheSecret, fetchAttestation,
+        ...(relay === undefined ? {} : { fetchRouterAttestation: sdk.routerAttestationRelay(relay, { fetch: noRedirect }) }) })
+  return verifiedFetch(client, `${base}/`)
+}
+
+function verifiedFetch(client: RouterHTTPClient | EnclaveHTTPClient, api: string): SecureFetch {
+  const evidence = new WeakMap<globalThis.Response, Attestation>()
+  const secure = (async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input)
+    if (!url.startsWith(api) || typeof init?.body !== "string" || !init.body) throw new Error("inference: unexpected Tinfoil request")
+    const response = await client.fetch(new URL(`v1/${url.slice(api.length)}`, client.baseURL), { ...init, redirect: "error" })
+    if (response.ok) evidence.set(response, attestationEvidence(client.currentVerification()))
+    return response
+  }) as SecureFetch
+  secure.attestation = response => {
+    const proof = evidence.get(response)
+    if (!proof) throw new Error("inference: missing Tinfoil verification report")
+    return proof
+  }
+  return secure
+}
+
 export async function loadSecureFetch(settings: TinfoilSettings = { baseURL: TINFOIL_BASE }): Promise<SecureFetch> {
   // EHBP last, so no provider setting can downgrade to the TLS transport.
   const options = { ...settings, transport: "ehbp" as const }
@@ -417,15 +472,10 @@ export async function loadSecureFetch(settings: TinfoilSettings = { baseURL: TIN
   let pending = secureFetches.get(key)
   if (!pending) {
     pending = (async () => {
-      let SecureClient: any
-      try { ({ SecureClient } = await import(TINFOIL_SDK)) }
+      let sdk: typeof import("tinfoil")
+      try { sdk = await import(TINFOIL_SDK) }
       catch { throw new Error("inference: tinfoil SDK failed to load; reinstall the plugin's dependencies") }
-      const client = new SecureClient(options)
-      // Attest once here: concurrent cold callers otherwise race separate ready() calls.
-      try { await client.ready() } catch { throw new Error("inference: Tinfoil attestation failed; nothing was sent") }
-      const secure = ((input: any, init: any) => client.fetch(input, init)) as SecureFetch
-      secure.attestation = () => attestationEvidence(client.getVerificationDocument())
-      return secure
+      try { return await connectTinfoil(options, sdk) } catch { throw new Error("inference: Tinfoil configuration or attestation failed; no inference sent") }
     })()
     secureFetches.set(key, pending)
     pending.catch(() => secureFetches.delete(key))
@@ -464,7 +514,16 @@ export function keyReader(deps: { credentials?: () => Promise<Record<string, any
       return parseKeyFile(text, env, `credentials.${provider} (${path})`)
     }
     const entries = await deps.registry?.list().catch(() => []) ?? []
-    const apiKey = entries.find(entry => entry.providerID === provider && typeof entry.settings?.apiKey === "string")?.settings?.apiKey
+    const apiKey = entries.find(entry => {
+      if (entry.providerID !== provider || typeof entry.settings?.apiKey !== "string") return false
+      if (provider !== "tinfoil") return true
+      // Decisions and their catalog are direct-account routes. Never reuse a
+      // proxy credential just because a provider has the canonical ID.
+      const { baseURL, tinfoil } = entry.settings
+      const api = baseURL === SENTINEL ? tinfoil?.baseURL : baseURL ?? TINFOIL_BASE
+      return typeof api === "string" && api.replace(/\/+$/, "") === TINFOIL_BASE.slice(0, -1)
+        && !tinfoil?.proxyURL && !tinfoil?.enclaveURL && (!tinfoil?.baseURL || tinfoil.baseURL === api)
+    })?.settings?.apiKey
     if (apiKey) return apiKey
     throw new Error(`inference: no ${provider} credential; set ${env}, point credentials.${provider} at a key file, or configure the ${provider} provider in OpenCode`)
   }
@@ -502,9 +561,7 @@ export function createClient(deps: {
       cancellation.throwIfAborted()
       // Error class names carry no submitted data; messages might, so they stay redacted.
       const kind = error instanceof Error && /^[A-Za-z]+Error$/.test(error.name) ? ` (${error.name})` : ""
-    // Observed 2026-10-27: the first request on a fresh client often fails this way; the next usually succeeds.
-    const hint = kind === " (KeyConfigMismatchError)" ? " Known first-request transient; a retry usually succeeds." : ""
-      throw new Error(tinfoil ? `inference.decide: Tinfoil transport failure${kind}; nothing was sent unverified.${hint}` : "inference.decide: network request failed")
+      throw new Error(tinfoil ? `inference.decide: Tinfoil transport failure${kind}; nothing was sent unverified.` : "inference.decide: network request failed")
     }
     // Do not echo upstream error bodies (they can contain state); map them to recovery hints.
     if (!response.ok) {
@@ -516,7 +573,7 @@ export function createClient(deps: {
     catch { cancellation.throwIfAborted(); throw new Error("inference.decide: invalid JSON response") }
     if (tinfoil) value = fromOpenAIDecisions(value, payload.questions, route.model)
     else validateResponse(value, payload.questions)
-    const attestation = tinfoil ? transport.attestation?.() : undefined
+    const attestation = tinfoil ? transport.attestation?.(response) : undefined
     const { model: resolvedModel, ...rest } = value
     return { ...rest, model: route.name, resolvedModel, ...(attestation ? { attestation } : {}) }
   }
@@ -588,6 +645,7 @@ export type RegistryModel = { id: string; modelID: string; providerID: string; n
 export type Registry = { list: () => Promise<RegistryModel[]>; defaultModel: () => Promise<string | undefined> }
 // Packages whose wire format is OpenAI chat, so image calls can be built directly.
 export const DIRECT_PACKAGES = ["opencode-tinfoil/provider", "@opencode/ai/providers/openai-compatible", "aisdk:@ai-sdk/openai-compatible"]
+const SENTINEL = "https://unencrypted.opencode-tinfoil.invalid/"
 // Registry capability claims are not evidence (an OpenAI-compatible gateway claimed
 // images for a GLM model and returned 400; claude-code bridges are not OpenAI chat).
 // Built-ins were probed on 2026-10-27 with solid-color PNGs, against the provider
@@ -788,7 +846,13 @@ export async function generateResult(input: GenerateInput, options: GenerateOpti
   parts.push({ type: "text", text: `===== QUESTION =====\n${input.question}` })
   const start = performance.now()
 
-  if (!imageCount) {
+  const settings = entry.settings ?? {}
+  const sentinel = settings.baseURL === SENTINEL
+  const marked = settings.tinfoil !== undefined || sentinel
+  const packaged = entry.package === "opencode-tinfoil/provider"
+  // The standalone provider supplies its own middleware. A transformed
+  // model uses a session hook that sessionless generation never invokes.
+  if (!imageCount && (!marked || (packaged && !sentinel))) {
     // The sessionless route has no system role. Evidence-handling instructions lead
     // the prompt only when there is evidence; a bare request is passed through.
     const evidence = input.paths.length > 0 || input.context !== undefined
@@ -807,19 +871,25 @@ export async function generateResult(input: GenerateInput, options: GenerateOpti
     return { answer: text.trim(), model: label, usage: {}, wall_ms: Math.round(performance.now() - start) }
   }
 
-  // Direct image call, assembled from the registry entry: same endpoint, key,
+  // Direct chat call, assembled from the registry entry: same endpoint, key,
   // and variant settings that OpenCode itself would use.
-  const settings = entry.settings ?? {}
-  const tinfoil = entry.package === "opencode-tinfoil/provider"
-  need(typeof settings.baseURL === "string", `${label} has no baseURL in the registry`)
-  const endpoint = `${settings.baseURL.replace(/\/+$/, "")}/chat/completions`
+  const tinfoil = marked || packaged
+  const marker = settings.tinfoil
+  if (marked) {
+    need(marker && typeof marker === "object" && !Array.isArray(marker), `${label}: missing verified transport settings`)
+    need(sentinel || marker.baseURL === undefined || marker.baseURL === settings.baseURL, `${label}: mismatched Tinfoil endpoints`)
+    need(DIRECT_PACKAGES.includes(entry.package ?? ""), `${label}: unsupported Tinfoil package`)
+  }
+  const baseURL = sentinel ? marker.baseURL : settings.baseURL
+  need(typeof baseURL === "string", `${label} has no baseURL in the registry`)
+  const endpoint = `${baseURL.replace(/\/+$/, "")}/chat/completions`
   need(tinfoil || /^https:\/\//.test(endpoint) || LOOPBACK.test(endpoint), `${label}: image calls need an https or loopback endpoint`)
   const effort = variant?.settings?.reasoningEffort ?? settings.reasoningEffort
   const signal = AbortSignal.any([operation, AbortSignal.timeout(120_000)])
   const transport: SecureFetch = tinfoil
-    ? await (options.secureFetch ?? loadSecureFetch)({ baseURL: settings.baseURL, ...(settings.tinfoil ?? {}) })
+    ? await (options.secureFetch ?? loadSecureFetch)({ ...marker, baseURL })
     : options.fetch ?? fetch
-  let response: Response
+  let response: globalThis.Response
   try {
     response = await transport(endpoint, {
       method: "POST", signal,
@@ -832,9 +902,7 @@ export async function generateResult(input: GenerateInput, options: GenerateOpti
   } catch (error) {
     signal.throwIfAborted()
     const kind = errorKind(error)
-    // Observed 2026-10-27: the first request on a fresh client often fails this way; the next usually succeeds.
-    const hint = kind === " (KeyConfigMismatchError)" ? " Known first-request transient; a retry usually succeeds." : ""
-    throw new Error(tinfoil ? `inference.generate: Tinfoil transport failure${kind}; nothing was sent unverified.${hint}` : `inference.generate: ${label} network request failed${kind}`)
+    throw new Error(tinfoil ? `inference.generate: Tinfoil transport failure${kind}; nothing was sent unverified.` : `inference.generate: ${label} network request failed${kind}`)
   }
   // Upstream error bodies are not echoed: they can contain submitted data.
   need(response.ok, `${label} HTTP ${response.status}`)
@@ -849,7 +917,7 @@ export async function generateResult(input: GenerateInput, options: GenerateOpti
     const count = data.usage?.[source]
     if (count !== undefined) { need(Number.isSafeInteger(count) && count >= 0, "invalid usage metadata"); usage[target] = count }
   }
-  const attestation = tinfoil ? transport.attestation?.() : undefined
+  const attestation = tinfoil ? transport.attestation?.(response) : undefined
   return { answer, model: label, ...(attestation ? { attestation } : {}), usage, wall_ms: Math.round(performance.now() - start) }
 }
 
@@ -925,7 +993,7 @@ export default {
         output: { type: "object", properties: {
           answer: { type: "string" }, model: { type: "string", description: "provider/model#variant actually used." },
           attestation: attestationSchema, wall_ms: { type: "integer", minimum: 0 },
-          usage: { type: "object", description: "Reported only for image calls; text calls go through OpenCode, which does not return usage.", properties: { input_tokens: { type: "integer", minimum: 0 }, output_tokens: { type: "integer", minimum: 0 } } },
+          usage: { type: "object", description: "Reported for direct chat calls when available. OpenCode sessionless generation returns no usage.", properties: { input_tokens: { type: "integer", minimum: 0 }, output_tokens: { type: "integer", minimum: 0 } } },
         }, required: ["answer", "model", "usage", "wall_ms"] },
         execute: async (args: GenerateInput, context: ToolCall) => {
           const output: GenerateResult = await generateResult(args, {

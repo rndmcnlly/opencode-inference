@@ -42,7 +42,7 @@ Use a commit hash in place of `main` to pin a revision. For a local checkout, gi
 
 1. The environment: `OPENROUTER_API_KEY`, `TINFOIL_API_KEY`.
 2. A key file named in `credentials` (below). The file may hold a bare key or a dotenv line such as `OPENROUTER_API_KEY=...`.
-3. The OpenCode provider with the same ID (`openrouter`, `tinfoil`), if it has an API key configured.
+3. The OpenCode provider with the same ID (`openrouter`, `tinfoil`), if it has an API key configured. Tinfoil proxy credentials are excluded from direct decisions and catalog requests.
 
 You only need the providers you use. Without a Tinfoil key, `tinfoil/` models fail with a clear error and `models()` lists them as hints only.
 
@@ -111,12 +111,12 @@ The plugin encodes structure (transports, wire formats, safety). The catalog is 
 
 A one-turn, tool-free micro-subagent.
 
-- **Text-only calls** use OpenCode's sessionless generation (`ctx.generate.text` in 2.1.4, documented as `ctx.experimental.generate.text`; both are feature-detected). The model string resolves through the same registry as sessions, so your credentials and provider plugins apply (for example, `opencode-tinfoil`'s attested transport) and no session is created.
+- **Text-only calls** normally use OpenCode's sessionless generation (`ctx.generate.text` in 2.1.4, documented as `ctx.experimental.generate.text`; both are feature-detected). This path skips session hooks. For Tinfoil-marked models on the host's compatible provider, including those transformed by `opencode-tinfoil`, the plugin therefore uses the verified chat path below for text too. It requires the real `tinfoil.baseURL` behind the `.invalid` placeholder and access to the provider credential when authentication is required.
   - Text files and context are inlined into the prompt.
   - There is no system role, so evidence-handling instructions lead the prompt, and only when evidence is supplied.
   - This path reports no token usage and has no max-tokens setting.
 - **Image calls** cannot use that route because it accepts text only. Instead, the plugin builds the request directly from the same registry entry: base URL, API key, variant `reasoningEffort`, and request body.
-  - Providers packaged with `opencode-tinfoil` go through Tinfoil's `SecureClient` using the entry's own settings, which may include a separate attestation bundle URL, and return `attestation` evidence.
+  - Providers packaged with `opencode-tinfoil` or marked with `settings.tinfoil` use the verified HTTP client and return `attestation` evidence.
   - This requires an OpenAI-chat package and credentials visible to plugins, or a loopback endpoint.
   - OpenCode-hosted providers keep their auth inside OpenCode, so they cannot take images here.
 - `images` means an image call can be built; `imagesVerified` means it has actually been probed. Built-in verified models: Tinfoil `gemma4-31b`, `deepseek-v4-1-flash`, `kimi-k3`. Add your own with `generate.verifiedImages`. Registry capability claims are not evidence: one OpenAI-compatible gateway claimed image input for a GLM model and returned HTTP 400. When probing a small local model, use two colors, since a 2B model answered "Blue" for a green image.
@@ -125,12 +125,13 @@ A one-turn, tool-free micro-subagent.
 
 ## Shared boundaries
 
-- Tinfoil traffic uses only the Tinfoil JS `SecureClient`, one attested client per endpoint. It verifies attestation first, then sends EHBP-encrypted bodies, and throws rather than sending plaintext. The EHBP transport is enforced, so no provider setting can downgrade it to TLS.
+- This plugin pins `tinfoil` 2.1.0. Its Tinfoil decision and direct chat requests use `RouterHTTPClient` (or `EnclaveHTTPClient` for a fixed `enclaveURL`) with explicit EHBP, including when a provider requests TLS. A failed verification stops inference. The decision catalog is a separate, ordinary HTTPS GET with the direct account key and no inference content.
+  - Direct decisions use the SDK's discovered router. For proxied chat, set provider `baseURL` to `https://proxy.example/sealed/v1/` and `tinfoil.proxyURL` to `https://proxy.example/sealed`. The mount is inferred from a non-default API URL ending in `/v1/` when omitted. The legacy `attestationBundleURL` names the base for **both** [attestation relays](https://docs.tinfoil.sh/guides/proxy-server), defaulting to the proxy mount. The client verifies the documents locally. The proxy needs `/router-attestation` and `/.well-known/tinfoil-attestation` under this mount. Old bundle-only servers cannot serve this client.
   - EHBP encrypts bodies, not headers.
-  - `attestation` carries `configRepo`, `releaseDigest`, and code and enclave fingerprints. Equal fingerprints mean the enclave is running the published release.
+  - `attestation` summarizes the SDK's current verified report at response time. `configRepo` and `releaseDigest` identify the verified code or runtime. V3 adds `configDigest` and, when present, `configName`. `verifiedAt` and `enclaveHost` are client metadata. Display fingerprints are SHA-256 hex of JSON `[name,value]` pairs sorted by field name, including platform and the registers fixed by the release. When it fixes none, `codeFingerprint` is absent and `enclaveFingerprint` covers all measured registers. These local summaries differ from legacy fingerprints. Verification is the SDK's job.
 - Files are read host-side under session permissions: the external-directory gate applies, and symlink targets are rechecked. Capability rejections happen before any permission prompt or file read.
 - Upstream error bodies are never echoed. Error class names and Effect tags are. `models()` never returns credentials, even though registry entries contain them.
-- **Known transient:** the first request on a fresh Tinfoil client often fails with `KeyConfigMismatchError`. By design there is no automatic retry, only a hint in the error message.
+- The SDK refreshes expired verification and handles key changes. The plugin never retries on a plaintext path.
 
 ## Why one file
 
